@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import akshare as ak
 import pandas as pd
 
-from backtest import ROOT, LISTED, build_panel
+from rotation.features import build_panel
+from rotation.settings import ROOT, LISTED
 
 
 def main(end):

@@ -5,16 +5,17 @@ import numpy as np
 import pandas as pd
 from numpy.testing import assert_allclose
 
-from backtest import ROOT, START, LISTED, PRICE_FEATURES, FEATURES, prepare
+from rotation.features import prepare
+from rotation.settings import ROOT, START, LISTED, PRICE_FEATURES, FEATURES
 
 
 def verify(ma20_cash=False):
     root = ROOT / "results"
-    portfolio = root / "ma20_cash" if ma20_cash else root
+    portfolio = root / ("ma20_cash" if ma20_cash else "baseline")
     nav = pd.read_csv(portfolio / "nav.csv", parse_dates=["date"]).set_index("date")
     trades = pd.read_csv(portfolio / "trades.csv", parse_dates=["date", "signal_date"])
-    pred = pd.read_csv(root / "scores.csv", parse_dates=["date", "fit_date"])
-    fits = pd.read_csv(root / "fits.csv", parse_dates=["fit_date", "first_signal", "last_signal", "last_label_open"])
+    pred = pd.read_csv(root / "shared" / "scores.csv", parse_dates=["date", "fit_date"])
+    fits = pd.read_csv(root / "shared" / "fits.csv", parse_dates=["fit_date", "first_signal", "last_signal", "last_label_open"])
     p = prepare()
     dates = pd.DatetimeIndex(p.date.unique()).sort_values()
     assert nav.index.equals(dates[dates >= START])
