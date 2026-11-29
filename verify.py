@@ -1,9 +1,11 @@
-"""Reconcile the saved fills against raw prices and independently refit selected months."""
+"""Reconcile the saved fills against raw prices and independently refit each month."""
+import json
+
 import numpy as np
 import pandas as pd
 from numpy.testing import assert_allclose
 
-from backtest import ROOT, LISTED, PRICE_FEATURES, FEATURES, prepare
+from backtest import ROOT, START, LISTED, PRICE_FEATURES, FEATURES, prepare
 
 
 def main():
@@ -14,7 +16,7 @@ def main():
     fits = pd.read_csv(root / "fits.csv", parse_dates=["fit_date", "first_signal", "last_signal", "last_label_open"])
     p = prepare()
     dates = pd.DatetimeIndex(p.date.unique()).sort_values()
-    assert nav.index.equals(dates[dates >= "2016-01-01"])
+    assert nav.index.equals(dates[dates >= START])
     raw = p.set_index(["date", "symbol"])
     scores = pred.pivot(index="date", columns="symbol", values="score")
     cash, symbol, shares = 1., None, 0.
@@ -22,13 +24,26 @@ def main():
     previous = dates[dates < nav.index.min()][-1]
     executed = trades.groupby("date")
     assert trades.date.isin(nav.index).all()
-    assert not pred.duplicated(["date", "symbol"]).any()
+    expected_keys = raw[(raw.next_date >= START) & raw.open.notna()].index
+    assert pred.set_index(["date", "symbol"]).index.sort_values().equals(expected_keys.sort_values())
+    assert np.isfinite(pred.score).all()
     assert fits.samples.is_monotonic_increasing
     assert (fits.last_label_open <= fits.fit_date).all()
-    assert fits.fit_date.tolist() == list(p[p.next_date >= "2016-01-01"].groupby(
+    assert fits.fit_date.tolist() == list(p[p.next_date >= START].groupby(
         p.next_date.dt.to_period("M")).date.min())
 
+    execution_month = raw.loc[expected_keys, "next_date"].dt.to_period("M")
+    required_fit = execution_month.groupby(execution_month).transform(lambda m: m.index.get_level_values("date").min())
+    actual_fit = pred.set_index(["date", "symbol"]).fit_date.reindex(expected_keys)
+    assert (actual_fit == required_fit).all()
+
+    first_opens = raw.xs(nav.index[0]).open
+    benchmark_shares = (0.2 / 1.0001) / first_opens
+    gross_nav = 1.
     for date, record in nav.iterrows():
+        previous_symbol = symbol
+        if date == pd.Timestamp("2022-01-13"):
+            benchmark_shares.loc["sh513100"] *= 5
         if date == pd.Timestamp("2022-01-13") and symbol == "sh513100":
             shares *= 5
             stop /= 5
@@ -49,6 +64,12 @@ def main():
             price = row.open if pd.notna(row.open) else row.marked_close / row.units
             open_nav += shares * price
         gross = 0.
+        # Independent fee-free replay: previous close to open in the old asset,
+        # then open to close in the asset actually held at today's close.
+        if previous_symbol:
+            row = raw.loc[(date, previous_symbol)]
+            if pd.notna(row.open):
+                gross_nav *= row.open * row.units / raw.at[(previous, previous_symbol), "marked_close"]
         if date in executed.groups:
             for fill in executed.get_group(date).itertuples():
                 assert fill.signal_date == previous
@@ -82,9 +103,18 @@ def main():
             row = raw.loc[(date, symbol)]
             value += shares * row.marked_close / row.units
             assert_allclose([stop, take], [record["stop"], record["take"]])
+            if pd.notna(row.open):
+                gross_nav *= row.close / row.open
+        quotes = raw.xs(date)
+        benchmark = benchmark_shares @ (quotes.marked_close / quotes.units)
+        assert_allclose(benchmark, record.benchmark_nav, atol=1e-11)
         assert_allclose(value, record.nav, atol=1e-11)
         previous = date
 
+    summary = json.loads((root / "summary.json").read_text())
+    years = (nav.index[-1] - fits.fit_date.iloc[0]).days / 365.2425
+    assert_allclose([gross_nav ** (1 / years) - value ** (1 / years), benchmark ** (1 / years) - 1],
+                    [summary["commission_drag_cagr"], summary["benchmark_cagr"]], atol=1e-11)
     # Derive every label directly from exchange session indices and opening quotes.
     opens = p.pivot(index="date", columns="symbol", values="open")
     opens.loc["2022-01-13":, "sh513100"] *= 5
@@ -92,7 +122,7 @@ def main():
         series = p[p.symbol == symbol].set_index("date")
         assert_allclose(series.y, (opens[symbol].shift(-6) / opens[symbol].shift(-1) - 1).loc[series.index],
                         equal_nan=True)
-    for cutoff in fits.fit_date.iloc[[0, len(fits) // 2, -1]]:
+    for cutoff in fits.fit_date:
         # Independent solution: ETF dummies plus six slopes and six ridge penalty rows.
         last_signal = dates[dates.get_loc(cutoff) - 6]
         train = p[p.date <= last_signal].dropna(subset=FEATURES + ["y"])
@@ -109,9 +139,8 @@ def main():
         weights = np.linalg.lstsq(np.vstack([design(train), penalty]), np.r_[train.y, np.zeros(6)], rcond=None)[0]
         test = pred[pred.fit_date == cutoff].merge(p, on=["date", "symbol"], validate="one_to_one")
         assert_allclose(design(test) @ weights, test.score, atol=1e-12)
-    print(f"Verified {len(nav)} sessions, {len(trades)} fills, {len(fits)} monthly cutoffs and three independent ridge refits.")
+    print(f"Verified {len(nav)} sessions, {len(trades)} fills, {len(fits)} monthly cutoffs and all monthly ridge refits, benchmark values and commission drag.")
 
 
 if __name__ == "__main__":
     main()
-

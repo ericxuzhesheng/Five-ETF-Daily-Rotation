@@ -18,11 +18,16 @@ PRICE_FEATURES = ["momentum", "reversal", "trend", "rsi", "bias"]
 FEATURES = PRICE_FEATURES + ["month_start"]
 FEE = 0.0001
 HURDLE = 0.0002
+START = pd.Timestamp("2014-01-01")
 
 
 def prepare():
     bars = pd.read_csv(ROOT / "data/bars.csv", parse_dates=["date"])
     cal = pd.DatetimeIndex(pd.read_csv(ROOT / "data/calendar.csv", parse_dates=["date"]).date)
+    return build_panel(bars, cal)
+
+
+def build_panel(bars, cal):
     if not cal.is_unique or not cal.is_monotonic_increasing or set(bars.symbol) != set(LISTED):
         raise ValueError("Unexpected calendar or universe")
     end = bars.date.max()
@@ -72,7 +77,7 @@ def prepare():
 
 def scores(panel):
     sample = panel.dropna(subset=FEATURES + ["y", "maturity"])
-    live = panel[panel.next_date >= "2016-01-01"].dropna(subset=FEATURES).copy()
+    live = panel[panel.next_date >= START].dropna(subset=FEATURES).copy()
     scored, fits = [], []
     # Group by execution month. Its first signal is the preceding month's final close.
     for _, block in live.groupby(live.next_date.dt.to_period("M"), sort=True):
@@ -81,7 +86,7 @@ def scores(panel):
         groups = train.groupby("symbol")
         mu = groups[FEATURES].mean()
         sigma = groups[PRICE_FEATURES].std(ddof=0)
-        if set(mu.index) != set(LISTED) or (sigma <= 0).any().any():
+        if set(mu.index) != set(LISTED) or not np.isfinite(sigma).all().all() or (sigma <= 0).any().any():
             raise ValueError(f"Invalid training history at {asof}")
         scale = sigma.assign(month_start=1.)[FEATURES]
         ybar = groups.y.mean()
@@ -104,7 +109,11 @@ def scores(panel):
 
 def simulate(panel, predictions):
     daily = panel.merge(predictions, on=["date", "symbol"], how="left", validate="one_to_one")
-    daily = daily[daily.next_date >= "2016-01-01"]
+    daily = daily[daily.next_date >= START]
+    quoted = daily.open.notna()
+    if (not np.isfinite(daily.loc[quoted, ["score", "atr"]]).all().all()
+            or daily.loc[~quoted, "score"].notna().any()):
+        raise ValueError("Every quoted ETF needs a finite score and ATR; halted ETFs cannot be scored")
     cash, qty = 1., 0.  # qty is in original listing-share units
     holding = target = None
     stop = take = entry_atr = np.nan
@@ -171,6 +180,13 @@ def main():
     panel = prepare()
     predictions, fits = scores(panel)
     nav, trades = simulate(panel, predictions)
+    # Buy the five ETFs in equal amounts at the first executable open and hold.
+    first = panel[panel.date == nav.date.iloc[0]].set_index("symbol")
+    allocation = 1 / (len(LISTED) * (1 + FEE) * first.open * first.units)
+    closes = panel.pivot(index="date", columns="symbol", values="marked_close").loc[nav.date]
+    if allocation.isna().any() or closes.isna().any().any():
+        raise ValueError("Benchmark requires executable first opens and complete valuations")
+    nav["benchmark_nav"] = (closes @ allocation).to_numpy()
     result = ROOT / "results"
     result.mkdir(exist_ok=True)
     for name, frame in [("nav", nav), ("trades", trades), ("scores", predictions), ("fits", fits)]:
@@ -184,12 +200,22 @@ def main():
                    max_drawdown=drawdown.min(), peak=str(series.loc[:trough].idxmax().date()),
                    trough=str(trough.date()), annual_gross_turnover=nav.gross_turnover.sum() / years,
                    fills=len(trades), cash_days=int(nav.holding.eq("cash").sum()), fits=len(fits))
+    # With all-in fills a buy scales wealth by 1/(1+fee), a sell by 1-fee.
+    buys = trades.side.eq("buy").sum()
+    sells = trades.side.eq("sell").sum()
+    gross_nav = series.iloc[-1] * (1 + FEE) ** buys / (1 - FEE) ** sells
+    summary.update(benchmark_nav=nav.benchmark_nav.iloc[-1],
+                   benchmark_cagr=nav.benchmark_nav.iloc[-1] ** (1 / years) - 1,
+                   commission_drag_cagr=gross_nav ** (1 / years) - 1 - summary["cagr"])
     output = json.dumps(summary, indent=2)
     (result / "summary.json").write_text(output + "\n", encoding="utf-8")
     print(output)
     fig, (ax, dd) = plt.subplots(2, 1, sharex=True, figsize=(10, 5.8),
                                  height_ratios=[3, 1], layout="constrained")
-    ax.plot(series.index, series, color="#17645b")
+    ax.plot(series.index, series, color="#17645b", label="Rotation")
+    benchmark = pd.Series([1., *nav.benchmark_nav], index=series.index)
+    ax.plot(benchmark.index, benchmark, color="#67758a", linewidth=1.3, label="Equal-weight buy and hold")
+    ax.legend(loc="upper left", frameon=False)
     ax.set(title="Five-ETF rotation | Net of commissions", ylabel="NAV (initial = 1)")
     dd.fill_between(drawdown.index, drawdown * 100, 0, color="#ae5839", alpha=0.75)
     dd.set(ylabel="Drawdown (%)")

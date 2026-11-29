@@ -1,14 +1,17 @@
 {
-  "start": "2016-01-04",
+  "start": "2014-01-02",
   "end": "2026-11-27",
-  "sessions": 2648,
-  "final_nav": 5.916828672902559,
-  "cagr": 0.17701788166860588,
-  "max_drawdown": -0.35740294804127903,
-  "peak": "2021-08-04",
-  "trough": "2022-10-10",
-  "annual_gross_turnover": 155.19423511282156,
-  "fills": 1693,
+  "sessions": 3137,
+  "final_nav": 6.936356893627952,
+  "cagr": 0.16190649889982556,
+  "max_drawdown": -0.6027725221994942,
+  "peak": "2015-06-02",
+  "trough": "2015-09-15",
+  "annual_gross_turnover": 154.86781128267106,
+  "fills": 1999,
   "cash_days": 3,
-  "fits": 131
+  "fits": 155,
+  "benchmark_nav": 3.4622473663588504,
+  "benchmark_cagr": 0.10100595705153959,
+  "commission_drag_cagr": 0.018136074141792857
 }
