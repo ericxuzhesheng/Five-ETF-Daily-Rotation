@@ -8,10 +8,11 @@ from numpy.testing import assert_allclose
 from backtest import ROOT, START, LISTED, PRICE_FEATURES, FEATURES, prepare
 
 
-def main():
+def verify(ma20_cash=False):
     root = ROOT / "results"
-    nav = pd.read_csv(root / "nav.csv", parse_dates=["date"]).set_index("date")
-    trades = pd.read_csv(root / "trades.csv", parse_dates=["date", "signal_date"])
+    portfolio = root / "ma20_cash" if ma20_cash else root
+    nav = pd.read_csv(portfolio / "nav.csv", parse_dates=["date"]).set_index("date")
+    trades = pd.read_csv(portfolio / "trades.csv", parse_dates=["date", "signal_date"])
     pred = pd.read_csv(root / "scores.csv", parse_dates=["date", "fit_date"])
     fits = pd.read_csv(root / "fits.csv", parse_dates=["fit_date", "first_signal", "last_signal", "last_label_open"])
     p = prepare()
@@ -37,6 +38,13 @@ def main():
     actual_fit = pred.set_index(["date", "symbol"]).fit_date.reindex(expected_keys)
     assert (actual_fit == required_fit).all()
 
+    if ma20_cash:
+        quotes = raw[raw.open.notna()].sort_index()
+        # Rebuild the 20-session test in integer price ticks, independent of TA-Lib.
+        ticks = (1000 * quotes.close * quotes.units).round().astype("int64")
+        totals = ticks.groupby(level="symbol").transform(lambda x: x.rolling(20).sum())
+        above_ma = 20 * ticks > totals
+
     first_opens = raw.xs(nav.index[0]).open
     benchmark_shares = (0.2 / 1.0001) / first_opens
     gross_nav = 1.
@@ -56,6 +64,8 @@ def main():
                 scores_at_close = scores_at_close.drop(symbol, errors="ignore")
         eligible = scores_at_close[scores_at_close > .0002]
         desired = eligible.idxmax() if len(eligible) else None
+        if ma20_cash and desired and not above_ma.at[(previous, desired)]:
+            desired = None
         if previous in nav.index:
             assert nav.at[previous, "next_target"] == (desired or "cash")
         open_nav = cash
@@ -111,10 +121,17 @@ def main():
         assert_allclose(value, record.nav, atol=1e-11)
         previous = date
 
-    summary = json.loads((root / "summary.json").read_text())
+    summary = json.loads((portfolio / "summary.json").read_text())
     years = (nav.index[-1] - fits.fit_date.iloc[0]).days / 365.2425
     assert_allclose([gross_nav ** (1 / years) - value ** (1 / years), benchmark ** (1 / years) - 1],
                     [summary["commission_drag_cagr"], summary["benchmark_cagr"]], atol=1e-11)
+    wealth = np.r_[1., nav.nav]
+    assert_allclose([value ** (1 / years) - 1, (wealth / np.maximum.accumulate(wealth) - 1).min(),
+                     nav.gross_turnover.sum() / years],
+                    [summary["cagr"], summary["max_drawdown"], summary["annual_gross_turnover"]])
+    if ma20_cash:
+        print(f"Verified the MA20 gate, {len(nav)} daily positions and {len(trades)} fills.")
+        return
     # Derive every label directly from exchange session indices and opening quotes.
     opens = p.pivot(index="date", columns="symbol", values="open")
     opens.loc["2022-01-13":, "sh513100"] *= 5
@@ -143,4 +160,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    verify()
+    verify(ma20_cash=True)

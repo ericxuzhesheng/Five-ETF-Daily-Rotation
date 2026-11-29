@@ -1,0 +1,17 @@
+{
+  "start": "2014-01-02",
+  "end": "2026-11-27",
+  "sessions": 3137,
+  "final_nav": 5.137168407574917,
+  "cagr": 0.13518631943213322,
+  "max_drawdown": -0.34886238180779194,
+  "peak": "2015-06-02",
+  "trough": "2015-08-17",
+  "annual_gross_turnover": 102.42097104279814,
+  "fills": 1322,
+  "cash_days": 1207,
+  "fits": 155,
+  "benchmark_nav": 3.4622473663588504,
+  "benchmark_cagr": 0.10100595705153959,
+  "commission_drag_cagr": 0.011687360793928736
+}

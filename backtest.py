@@ -107,7 +107,7 @@ def scores(panel):
     return pd.concat(scored), pd.DataFrame(fits)
 
 
-def simulate(panel, predictions):
+def simulate(panel, predictions, *, ma20_cash=False):
     daily = panel.merge(predictions, on=["date", "symbol"], how="left", validate="one_to_one")
     daily = daily[daily.next_date >= START]
     quoted = daily.open.notna()
@@ -163,6 +163,11 @@ def simulate(panel, predictions):
                 forced_exit = True
         # day is ordered by symbol, so exact ties have a deterministic outcome.
         target = candidates.idxmax() if len(candidates) and candidates.max() > HURDLE else None
+        # Bias is dimensionless. Treat rounding noise at an exact SMA touch as flat.
+        if ma20_cash and target and day.at[target, "bias"] <= 1e-12:
+            target = None
+            if not forced_exit:
+                reason = "ma20_cash"
         entry_atr = day.at[target, "atr"] if target else np.nan
         if signal_date is not None:
             units = day.at[holding, "units"] if holding else 1.
@@ -174,6 +179,26 @@ def simulate(panel, predictions):
     trades = pd.DataFrame(trades, columns=["date", "signal_date", "symbol", "side", "price", "shares",
                                            "notional", "commission", "reason", "stop", "take"])
     return nav, trades
+
+
+def performance(nav, trades, fits):
+    series = pd.concat([pd.Series([1.], index=[fits.fit_date.iloc[0]]), nav.set_index("date").nav])
+    drawdown = series / series.cummax() - 1
+    trough = drawdown.idxmin()
+    years = (series.index[-1] - series.index[0]).days / 365.2425
+    summary = dict(start=str(nav.date.min().date()), end=str(nav.date.max().date()), sessions=len(nav),
+                   final_nav=series.iloc[-1], cagr=series.iloc[-1] ** (1 / years) - 1,
+                   max_drawdown=drawdown.min(), peak=str(series.loc[:trough].idxmax().date()),
+                   trough=str(trough.date()), annual_gross_turnover=nav.gross_turnover.sum() / years,
+                   fills=len(trades), cash_days=int(nav.holding.eq("cash").sum()), fits=len(fits))
+    # With all-in fills a buy scales wealth by 1/(1+fee), a sell by 1-fee.
+    buys = trades.side.eq("buy").sum()
+    sells = trades.side.eq("sell").sum()
+    gross_nav = series.iloc[-1] * (1 + FEE) ** buys / (1 - FEE) ** sells
+    summary.update(benchmark_nav=nav.benchmark_nav.iloc[-1],
+                   benchmark_cagr=nav.benchmark_nav.iloc[-1] ** (1 / years) - 1,
+                   commission_drag_cagr=gross_nav ** (1 / years) - 1 - summary["cagr"])
+    return summary, series, drawdown
 
 
 def main():
@@ -191,22 +216,7 @@ def main():
     result.mkdir(exist_ok=True)
     for name, frame in [("nav", nav), ("trades", trades), ("scores", predictions), ("fits", fits)]:
         frame.to_csv(result / f"{name}.csv", index=False)
-    series = pd.concat([pd.Series([1.], index=[fits.fit_date.iloc[0]]), nav.set_index("date").nav])
-    drawdown = series / series.cummax() - 1
-    trough = drawdown.idxmin()
-    years = (series.index[-1] - series.index[0]).days / 365.2425
-    summary = dict(start=str(nav.date.min().date()), end=str(nav.date.max().date()), sessions=len(nav),
-                   final_nav=series.iloc[-1], cagr=series.iloc[-1] ** (1 / years) - 1,
-                   max_drawdown=drawdown.min(), peak=str(series.loc[:trough].idxmax().date()),
-                   trough=str(trough.date()), annual_gross_turnover=nav.gross_turnover.sum() / years,
-                   fills=len(trades), cash_days=int(nav.holding.eq("cash").sum()), fits=len(fits))
-    # With all-in fills a buy scales wealth by 1/(1+fee), a sell by 1-fee.
-    buys = trades.side.eq("buy").sum()
-    sells = trades.side.eq("sell").sum()
-    gross_nav = series.iloc[-1] * (1 + FEE) ** buys / (1 - FEE) ** sells
-    summary.update(benchmark_nav=nav.benchmark_nav.iloc[-1],
-                   benchmark_cagr=nav.benchmark_nav.iloc[-1] ** (1 / years) - 1,
-                   commission_drag_cagr=gross_nav ** (1 / years) - 1 - summary["cagr"])
+    summary, series, drawdown = performance(nav, trades, fits)
     output = json.dumps(summary, indent=2)
     (result / "summary.json").write_text(output + "\n", encoding="utf-8")
     print(output)
@@ -222,6 +232,30 @@ def main():
     for axis in (ax, dd):
         axis.grid(axis="y", alpha=0.2)
     fig.savefig(result / "nav.png", dpi=160)
+    plt.close(fig)
+
+    risk_nav, risk_trades = simulate(panel, predictions, ma20_cash=True)
+    risk_nav["benchmark_nav"] = nav.set_index("date").benchmark_nav.loc[risk_nav.date].to_numpy()
+    risk, risk_series, risk_dd = performance(risk_nav, risk_trades, fits)
+    risk_dir = result / "ma20_cash"
+    risk_dir.mkdir(exist_ok=True)
+    risk_nav.to_csv(risk_dir / "nav.csv", index=False)
+    risk_trades.to_csv(risk_dir / "trades.csv", index=False)
+    risk_json = json.dumps(risk, indent=2)
+    (risk_dir / "summary.json").write_text(risk_json + "\n", encoding="utf-8")
+    print("MA20 cash filter", risk_json)
+    fig, (ax, dd) = plt.subplots(2, 1, sharex=True, figsize=(10, 6),
+                                 height_ratios=[2, 1], layout="constrained")
+    for label, wealth, depth, color in [("Original", series, drawdown, "#697789"),
+                                        ("MA20 cash filter", risk_series, risk_dd, "#186857")]:
+        ax.plot(wealth, label=label, color=color, linewidth=1.3)
+        dd.plot(100 * depth, color=color, linewidth=1.0)
+    ax.set(title="Five-ETF rotation | Original vs. MA20 cash filter", ylabel="Net asset value")
+    dd.set(ylabel="Drawdown (%)")
+    ax.legend(frameon=False)
+    for axis in (ax, dd):
+        axis.grid(axis="y", alpha=0.2)
+    fig.savefig(risk_dir / "comparison.png", dpi=160)
     plt.close(fig)
 
 
